@@ -354,6 +354,20 @@ Even though we're proxying assets, Cloudflare still applies its optimizations:
 - **Purpose:** How long browsers cache assets
 - **Recommendation:** Keep default (1 week) or increase if assets rarely change
 
+#### `HTML_BROWSER_CACHE_TTL`
+- **Type:** Text (number)
+- **Default:** `0` (always revalidate)
+- **Purpose:** How long browsers may reuse an HTML page without checking back
+- **Why it exists:** The origin fetch uses `cf.cacheTtl = EDGE_CACHE_TTL` (1 year).
+  Cloudflare propagates that into the browser-facing `Cache-Control`, which on HTML
+  pins stale pages in every visitor's local cache - so republished Webflow content
+  never reaches returning visitors, and no cache purge can fix it because the entry
+  already lives on their disk.
+- **Recommendation:** Keep `0`. HTML is served as
+  `public, s-maxage=<EDGE_CACHE_TTL>, max-age=0, must-revalidate`, which keeps full
+  edge caching while letting browsers revalidate. Webflow sends `Last-Modified`, so
+  revalidation is a cheap `304`, not a re-download.
+
 #### `CATCH_ALL_EXTERNAL`
 - **Type:** Text
 - **Values:** `true`, `false`

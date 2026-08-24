@@ -68,6 +68,10 @@
  *   Note: Separate quality setting for OG/Twitter images
  * - EDGE_CACHE_TTL: Edge cache TTL in seconds (default: 31536000 = 1 year)
  * - BROWSER_CACHE_TTL: Browser cache TTL in seconds (default: 604800 = 1 week)
+ *   Applies to ASSETS only (hashed, immutable files) - never to HTML
+ * - HTML_BROWSER_CACHE_TTL: Browser cache TTL for HTML pages (default: 0)
+ *   HTML is sent with must-revalidate so republished Webflow content reaches
+ *   returning visitors immediately. Leave at 0 unless you want stale HTML.
  * - CATCH_ALL_EXTERNAL: "true" or "false" (default: "false")
  * 
  * PREREQUISITES:
@@ -134,7 +138,8 @@ const DEFAULT_CONFIG = {
   
   // Cache settings (in seconds)
   EDGE_CACHE_TTL: 31536000,    // 1 year (for Cloudflare's edge cache)
-  BROWSER_CACHE_TTL: 604800,   // 1 week (for browser cache)
+  BROWSER_CACHE_TTL: 604800,   // 1 week (browser cache; ASSETS ONLY)
+  HTML_BROWSER_CACHE_TTL: 0,   // HTML always revalidates - never pin HTML in a browser cache
   
   // Process images from any external domain (not just Webflow CDN)
   CATCH_ALL_EXTERNAL: false,   // Set to true to process all external images
@@ -296,6 +301,7 @@ function getConfig(env, request) {
     const imageQuality = parseInt(env.IMAGE_QUALITY || DEFAULT_CONFIG.IMAGE_QUALITY, 10);
     const edgeCacheTtl = parseInt(env.EDGE_CACHE_TTL || DEFAULT_CONFIG.EDGE_CACHE_TTL, 10);
     const browserCacheTtl = parseInt(env.BROWSER_CACHE_TTL || DEFAULT_CONFIG.BROWSER_CACHE_TTL, 10);
+    const htmlBrowserCacheTtl = parseInt(env.HTML_BROWSER_CACHE_TTL ?? DEFAULT_CONFIG.HTML_BROWSER_CACHE_TTL, 10);
     const catchAllExternal = env.CATCH_ALL_EXTERNAL === 'true' || DEFAULT_CONFIG.CATCH_ALL_EXTERNAL;
     const imageFormat = env.IMAGE_FORMAT || DEFAULT_CONFIG.IMAGE_FORMAT;
     const validFormats = ['auto', 'webp', 'avif'];
@@ -314,6 +320,7 @@ function getConfig(env, request) {
       OG_IMAGE_QUALITY: ogImageQuality,
       EDGE_CACHE_TTL: edgeCacheTtl,
       BROWSER_CACHE_TTL: browserCacheTtl,
+      HTML_BROWSER_CACHE_TTL: htmlBrowserCacheTtl,
       CATCH_ALL_EXTERNAL: catchAllExternal,
     };
   }
@@ -330,6 +337,7 @@ function getConfig(env, request) {
   const imageQuality = parseInt(env.IMAGE_QUALITY || DEFAULT_CONFIG.IMAGE_QUALITY, 10);
   const edgeCacheTtl = parseInt(env.EDGE_CACHE_TTL || DEFAULT_CONFIG.EDGE_CACHE_TTL, 10);
   const browserCacheTtl = parseInt(env.BROWSER_CACHE_TTL || DEFAULT_CONFIG.BROWSER_CACHE_TTL, 10);
+  const htmlBrowserCacheTtl = parseInt(env.HTML_BROWSER_CACHE_TTL ?? DEFAULT_CONFIG.HTML_BROWSER_CACHE_TTL, 10);
   const catchAllExternal = env.CATCH_ALL_EXTERNAL === 'true' || DEFAULT_CONFIG.CATCH_ALL_EXTERNAL;
   
   // Validate image format
@@ -354,6 +362,7 @@ function getConfig(env, request) {
     OG_IMAGE_QUALITY: ogImageQuality,
     EDGE_CACHE_TTL: edgeCacheTtl,
     BROWSER_CACHE_TTL: browserCacheTtl,
+    HTML_BROWSER_CACHE_TTL: htmlBrowserCacheTtl,
     CATCH_ALL_EXTERNAL: catchAllExternal,
   };
 }
@@ -377,6 +386,11 @@ function validateConfig(config) {
   if (isNaN(config.BROWSER_CACHE_TTL) || config.BROWSER_CACHE_TTL < 0) {
     console.warn(`Invalid BROWSER_CACHE_TTL: ${config.BROWSER_CACHE_TTL}, using default: ${DEFAULT_CONFIG.BROWSER_CACHE_TTL}`);
     config.BROWSER_CACHE_TTL = DEFAULT_CONFIG.BROWSER_CACHE_TTL;
+  }
+  
+  if (isNaN(config.HTML_BROWSER_CACHE_TTL) || config.HTML_BROWSER_CACHE_TTL < 0) {
+    console.warn(`Invalid HTML_BROWSER_CACHE_TTL: ${config.HTML_BROWSER_CACHE_TTL}, using default: ${DEFAULT_CONFIG.HTML_BROWSER_CACHE_TTL}`);
+    config.HTML_BROWSER_CACHE_TTL = DEFAULT_CONFIG.HTML_BROWSER_CACHE_TTL;
   }
   
   // Validate OG image quality (check for NaN first)
@@ -413,12 +427,12 @@ async function transformHtmlResponse(response, config) {
   } catch (textError) {
     // If we can't read the response body, return cloned original response
     console.error('Failed to read response text:', textError.message);
-    return responseClone;
+    return withHtmlCacheHeaders(responseClone, config);
   }
   
   // Quick check - any Webflow CDN assets worth processing?
   if (!hasWebflowAssets(html, config)) {
-    return createResponse(html, response);
+    return createResponse(html, response, config);
   }
   
   try {
@@ -431,11 +445,11 @@ async function transformHtmlResponse(response, config) {
     // Transform all asset URLs (CSS, JS, fonts, icons)
     html = transformAllAssetUrls(html, config, domainInfo);
     
-    return createResponse(html, response);
+    return createResponse(html, response, config);
   } catch (transformError) {
     // If transformation fails, return original response
     console.error('Transformation error:', transformError.message, transformError.stack);
-    return responseClone;
+    return withHtmlCacheHeaders(responseClone, config);
   }
 }
 
@@ -1082,12 +1096,48 @@ function getExtension(pathname) {
 /**
  * Create a new Response with transformed HTML
  */
-function createResponse(html, originalResponse) {
+/**
+ * Apply the HTML caching policy: long TTL at the edge, revalidate in the browser.
+ *
+ * The origin fetch uses cf.cacheTtl = EDGE_CACHE_TTL (1 year by default), and
+ * Cloudflare propagates that into the browser-facing Cache-Control. On HTML that
+ * pins stale pages in every visitor's local cache, so republished Webflow content
+ * never reaches anyone who has already visited - and no cache purge can fix it,
+ * because the entry already lives on their disk.
+ *
+ * Keep the long TTL at the edge (s-maxage) and make browsers check in (max-age=0).
+ * Webflow sends Last-Modified, so revalidation costs a cheap 304.
+ */
+function applyHtmlCacheHeaders(headers, config) {
+  headers.set(
+    'Cache-Control',
+    'public, s-maxage=' + config.EDGE_CACHE_TTL +
+    ', max-age=' + config.HTML_BROWSER_CACHE_TTL +
+    ', must-revalidate'
+  );
+}
+
+/**
+ * Rewrap an untransformed HTML response so it still carries the correct cache policy.
+ */
+function withHtmlCacheHeaders(response, config) {
+  const headers = new Headers(response.headers);
+  applyHtmlCacheHeaders(headers, config);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: headers,
+  });
+}
+
+function createResponse(html, originalResponse, config) {
   // Create new headers (original might be immutable)
   const headers = new Headers(originalResponse.headers);
   
   // Ensure correct content type
   headers.set('Content-Type', 'text/html; charset=utf-8');
+  
+  applyHtmlCacheHeaders(headers, config);
   
   return new Response(html, {
     status: originalResponse.status,
