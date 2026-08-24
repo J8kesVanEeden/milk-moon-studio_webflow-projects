@@ -30,7 +30,8 @@
  *    - Rewrites Webflow CDN asset URLs to use /asset-cache/ proxy
  *    - Caches assets on your domain for fast edge delivery
  *    - Handles CORS for cross-origin usage
- *    - EXCLUDES: Finsweet Attributes script and Webflow internal JavaScript chunks
+ *    - EXCLUDES: Finsweet Attributes script, Webflow's JS runtime (webflow.<hash>.js)
+ *      and its lazily-loaded chunks, and Webflow internal chunks (/dist/chunk-*.js)
  * 
  * 5. Caching Strategy:
  *    - HTML responses: Cached at Cloudflare edge
@@ -45,6 +46,8 @@
  * FIXES APPLIED:
  * - Finsweet Attributes script is excluded from transformation (preserves custom attributes)
  * - Webflow internal JavaScript chunks (/dist/chunk-*.js) are excluded from transformation
+ * - Webflow's JS runtime (/js/webflow.<hash>.js) is excluded - proxying it breaks
+ *   webpack chunk loading and kills window.Webflow (see isUnproxyableWebflowJs)
  * - Response status check before transforming (prevents transforming error pages)
  * - Error handling in transformHtmlResponse (prevents worker crashes)
  * 
@@ -167,6 +170,27 @@ const EXCLUDED_DOMAINS = [
   'fonts.googleapis.com',
   'fonts.gstatic.com',
 ];
+
+/**
+ * Webflow JavaScript that must NEVER be proxied.
+ *
+ * webflow.<hash>.js is a webpack bundle whose runtime resolves its lazily-loaded
+ * chunks relative to its own script URL. When the bundle is proxied, that resolves
+ * to /asset-cache/webflow.achunk.<hash>.js - a bare filename with no encoded target
+ * URL - which this Worker rejects with 400 "Invalid URL scheme". The result is a
+ * ChunkLoadError, window.Webflow never initializes, and every Webflow interaction,
+ * slider, tab, dropdown, lightbox and form handler silently stops working.
+ *
+ * The previous check only matched /dist/, but Webflow serves the bundle from
+ * /js/webflow.<hash>.js, so it was never excluded.
+ *
+ * Matches: /js/webflow.<hash>.js, /js/webflow.achunk.<hash>.js, /dist/chunk-*.js
+ */
+function isUnproxyableWebflowJs(pathname) {
+  return pathname.includes('/dist/chunk-') ||
+         (pathname.includes('/dist/') && pathname.endsWith('.js')) ||
+         /\/webflow(\.[^/]*)?\.js$/i.test(pathname);
+}
 
 // ============================================
 // WORKER ENTRY POINT
@@ -758,19 +782,18 @@ function transformScriptTags(html, config, domainInfo) {
         // Only parse if it's a full URL (starts with http:// or https://)
         if (url.startsWith('http://') || url.startsWith('https://')) {
           const parsed = new URL(url);
-          if (parsed.pathname.includes('/dist/chunk-') || 
-              (parsed.pathname.includes('/dist/') && parsed.pathname.endsWith('.js'))) {
+          if (isUnproxyableWebflowJs(parsed.pathname)) {
             return match; // Return unchanged
           }
         } else {
           // For relative URLs, check the string directly
-          if (url.includes('/dist/chunk-') || (url.includes('/dist/') && url.endsWith('.js'))) {
+          if (isUnproxyableWebflowJs(url)) {
             return match; // Return unchanged
           }
         }
       } catch {
         // If URL parsing fails, fall back to string check
-        if (url.includes('/dist/chunk-') || (url.includes('/dist/') && url.endsWith('.js'))) {
+        if (isUnproxyableWebflowJs(url)) {
           return match; // Return unchanged
         }
       }
@@ -956,7 +979,7 @@ function transformAssetUrl(url, config, domainInfo) {
   
   // Skip Webflow's internal JavaScript chunks - these must load directly from Webflow CDN
   // These are core site functionality files that can't be proxied (e.g., /dist/chunk-*.js)
-  if (parsed.pathname.includes('/dist/chunk-') || (parsed.pathname.includes('/dist/') && parsed.pathname.endsWith('.js'))) {
+  if (isUnproxyableWebflowJs(parsed.pathname)) {
     return url;
   }
   

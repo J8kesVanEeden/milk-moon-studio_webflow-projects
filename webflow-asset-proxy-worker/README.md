@@ -1149,6 +1149,26 @@ image-500.jpg 500w, image-1000.jpg 1000w, image-2000.jpg 2x
 - Check route pattern matches your domain
 - Clear browser cache and reload
 
+### Webflow Interactions / Sliders / Forms Stop Working
+
+**Symptom:** The page renders correctly but nothing is interactive. Console shows
+`ChunkLoadError: Loading chunk NNN failed` and a series of
+`400 Invalid URL scheme` responses for `/asset-cache/webflow.achunk.<hash>.js`.
+`window.Webflow` is `undefined`.
+
+**Cause:** Webflow's JS runtime (`/js/webflow.<hash>.js`) is a webpack bundle that
+resolves its lazily-loaded chunks *relative to its own script URL*. If the bundle is
+proxied through `/asset-cache/`, webpack builds chunk URLs like
+`/asset-cache/webflow.achunk.<hash>.js` - a bare filename with no encoded target -
+which the Worker rejects with 400.
+
+**Solution:** `webflow.<hash>.js` must load directly from Webflow's CDN. This is
+handled by `isUnproxyableWebflowJs()`. If you have customised the exclusion logic,
+make sure it matches `/js/webflow.*.js` and not just `/dist/`.
+
+**Note:** This costs you edge caching on a single ~4 KB file. Webflow's CDN already
+serves it well, so the trade-off is negligible next to having interactions work.
+
 ### OG Images Not Optimized
 
 **Symptom:** OG images still using original URLs.
