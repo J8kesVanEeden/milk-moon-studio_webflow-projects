@@ -310,6 +310,25 @@ Even though we're proxying assets, Cloudflare still applies its optimizations:
 - **Purpose:** Your domain name, used to build proxy URLs
 - **Auto-detection:** If not set, detects from request URL
 - **Validation:** Must be a valid domain format
+- **⚠️ Must be the exact host your site is served from.** Either an apex domain
+  (`example.com`) or a `www` subdomain (`www.example.com`) is fine - what matters is
+  that it matches whichever one your visitors actually land on. A mismatch in either
+  direction breaks the site:
+
+  | Site serves from | `DOMAIN` | Result |
+  |---|---|---|
+  | `www.example.com` | `www.example.com` | ✅ correct |
+  | `example.com` | `example.com` | ✅ correct |
+  | `www.example.com` | `example.com` | ❌ assets point at apex, which redirects |
+  | `example.com` | `www.example.com` | ❌ assets point at www, which redirects |
+
+  When `DOMAIN` does not match, every rewritten asset URL points at a host that
+  redirects to the canonical one. Webflow tags its stylesheets and JS runtime with
+  `crossorigin="anonymous"` + `integrity`, so those are fetched in CORS mode - and a
+  CORS-mode fetch that hits a redirect carrying no `Access-Control-Allow-Origin`
+  header fails outright. The browser never follows through to the working URL.
+  Symptom: a completely unstyled site. See
+  [CSS Not Loading / Blocked by CORS](#css-not-loading--blocked-by-cors).
 
 ### Optional Variables
 
@@ -353,6 +372,20 @@ Even though we're proxying assets, Cloudflare still applies its optimizations:
 - **Default:** `604800` (1 week in seconds)
 - **Purpose:** How long browsers cache assets
 - **Recommendation:** Keep default (1 week) or increase if assets rarely change
+
+#### `HTML_BROWSER_CACHE_TTL`
+- **Type:** Text (number)
+- **Default:** `0` (always revalidate)
+- **Purpose:** How long browsers may reuse an HTML page without checking back
+- **Why it exists:** The origin fetch uses `cf.cacheTtl = EDGE_CACHE_TTL` (1 year).
+  Cloudflare propagates that into the browser-facing `Cache-Control`, which on HTML
+  pins stale pages in every visitor's local cache - so republished Webflow content
+  never reaches returning visitors, and no cache purge can fix it because the entry
+  already lives on their disk.
+- **Recommendation:** Keep `0`. HTML is served as
+  `public, s-maxage=<EDGE_CACHE_TTL>, max-age=0, must-revalidate`, which keeps full
+  edge caching while letting browsers revalidate. Webflow sends `Last-Modified`, so
+  revalidation is a cheap `304`, not a re-download.
 
 #### `CATCH_ALL_EXTERNAL`
 - **Type:** Text
@@ -1135,6 +1168,39 @@ image-500.jpg 500w, image-1000.jpg 1000w, image-2000.jpg 2x
 - Add your domain to Allowed Origins
 - Check Worker logs in Cloudflare Dashboard
 
+### CSS Not Loading / Blocked by CORS
+
+**Symptom:** The site renders with no styling at all. Console shows:
+
+```
+Access to CSS stylesheet at 'https://example.com/asset-cache/...' from origin
+'https://www.example.com' has been blocked by CORS policy: No
+'Access-Control-Allow-Origin' header is present on the requested resource.
+```
+
+**Cause:** `DOMAIN` does not match the host the site is served from. This happens in
+both directions - `DOMAIN=example.com` on a site served from `www.example.com`, or
+`DOMAIN=www.example.com` on a site served from the apex. Either is fine on its own;
+only the mismatch breaks. Rewritten asset URLs point at a host that redirects, and
+because
+Webflow marks its CSS and JS runtime `crossorigin="anonymous"` with an `integrity`
+hash, they are fetched in CORS mode. A CORS-mode fetch that lands on a redirect
+carrying no `Access-Control-Allow-Origin` header fails immediately.
+
+**This will not reproduce with curl.** Fetching the asset directly returns a
+perfectly good `200` with correct CORS headers, because curl follows the redirect
+without enforcing CORS. You have to load the page in a browser to see it.
+
+**Check:**
+1. View source and look at the hostname in the rewritten `/asset-cache/` URLs
+2. Compare it to the host in your address bar - they must match exactly
+3. `curl -sI https://<apex>/...` - a `301` with no `access-control-allow-origin`
+   header confirms it
+
+**Solution:** Set `DOMAIN` to the exact host your site serves from - apex or `www`,
+whichever your visitors land on - then redeploy. Do not add or remove the `www.`
+prefix to match some convention; match what the site actually serves.
+
 ### Assets Not Being Proxied
 
 **Symptom:** CSS/JS still loading from Webflow CDN.
@@ -1148,6 +1214,26 @@ image-500.jpg 500w, image-1000.jpg 1000w, image-2000.jpg 2x
 - Verify route is active
 - Check route pattern matches your domain
 - Clear browser cache and reload
+
+### Webflow Interactions / Sliders / Forms Stop Working
+
+**Symptom:** The page renders correctly but nothing is interactive. Console shows
+`ChunkLoadError: Loading chunk NNN failed` and a series of
+`400 Invalid URL scheme` responses for `/asset-cache/webflow.achunk.<hash>.js`.
+`window.Webflow` is `undefined`.
+
+**Cause:** Webflow's JS runtime (`/js/webflow.<hash>.js`) is a webpack bundle that
+resolves its lazily-loaded chunks *relative to its own script URL*. If the bundle is
+proxied through `/asset-cache/`, webpack builds chunk URLs like
+`/asset-cache/webflow.achunk.<hash>.js` - a bare filename with no encoded target -
+which the Worker rejects with 400.
+
+**Solution:** `webflow.<hash>.js` must load directly from Webflow's CDN. This is
+handled by `isUnproxyableWebflowJs()`. If you have customised the exclusion logic,
+make sure it matches `/js/webflow.*.js` and not just `/dist/`.
+
+**Note:** This costs you edge caching on a single ~4 KB file. Webflow's CDN already
+serves it well, so the trade-off is negligible next to having interactions work.
 
 ### OG Images Not Optimized
 
